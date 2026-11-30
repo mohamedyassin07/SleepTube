@@ -51,6 +51,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PageSize
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -67,6 +68,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -92,6 +94,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -242,10 +245,32 @@ private fun HeroBackground(item: VideoItem?, blurred: Boolean = false) {
     )
 }
 
+/** Pages for a looping pager: far more than needed, so both ends wrap around. */
+private const val LOOP = 10_000
+
+/** Virtual page count: wraps only when there are at least 2 items. */
+private fun loopCount(size: Int) = if (size > 1) size * LOOP else size
+
+/** Virtual page to start on so that the real item is [index] and both directions are open. */
+private fun loopStart(size: Int, index: Int) = if (size > 1) size * (LOOP / 2) + index else index.coerceAtLeast(0)
+
+private fun real(page: Int, size: Int) = if (size <= 0) 0 else page.mod(size)
+
+/** Nearest virtual page to [state]'s current one that shows real item [target]. */
+private fun nearestPage(state: PagerState, size: Int, target: Int): Int {
+    if (size <= 1) return target.coerceAtLeast(0)
+    val cur = state.currentPage
+    var d = target - real(cur, size)
+    if (d > size / 2) d -= size
+    if (d < -size / 2) d += size
+    return cur + d
+}
+
 /**
- * Console-style home. [selected] / [onSelect]: the highlighted tile (kept by the caller so it
- * survives returning from the player). Tap a tile to highlight it, tap it again (or the big
- * button) to continue watching.
+ * Console-style home: one big card per channel (picture, name, episode, progress) in the middle
+ * of the screen, swiped left / right as a whole; it wraps from the last to the first and back.
+ * Tap the centred card to continue watching, a side card to bring it to the centre.
+ * [selected] / [onSelect]: the centred channel, kept by the caller across the player round trip.
  */
 @Composable
 fun TvHomeScreen(
@@ -261,160 +286,129 @@ fun TvHomeScreen(
     onSettings: () -> Unit,
     onOpen: (TvChannel) -> Unit,
 ) {
-    val sel = selected.coerceIn(0, (channels.size - 1).coerceAtLeast(0))
-    val ch = channels.getOrNull(sel)
-    val next = remember(ch?.key, tick, ch?.videos?.size) { ch?.let { nextUpIndex(it.videos) } ?: 0 }
-    val nextVideo = ch?.videos?.getOrNull(next)
-    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    val listState = rememberLazyListState()
-    LaunchedEffect(sel, channels.size) {
-        if (channels.isNotEmpty()) listState.animateScrollToItem((sel - 1).coerceAtLeast(0))
-    }
+    val size = channels.size
+    val sel = selected.coerceIn(0, (size - 1).coerceAtLeast(0))
 
-    Box(
-        Modifier.fillMaxSize().background(Color.Black)
-            // Swipe anywhere to move between tiles.
-            .pointerInput(channels.size, sel) {
-                var total = 0f
-                detectHorizontalDragGestures(
-                    onDragStart = { total = 0f },
-                    onDragEnd = {
-                        val min = 60.dp.toPx()
-                        if (abs(total) > min) {
-                            // RTL: the next tile sits to the left, so dragging right moves forward.
-                            val forward = if (rtl) total > 0 else total < 0
-                            val n = (sel + if (forward) 1 else -1).coerceIn(0, (channels.size - 1).coerceAtLeast(0))
-                            if (n != sel) onSelect(n)
-                        }
-                    },
-                ) { _, amount -> total += amount }
-            }
-    ) {
-        HeroBackground(nextVideo)
-
-        if (channels.isEmpty()) {
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        if (size == 0) {
+            HeroBackground(null)
             Text(
                 "مفيش فيديوهات لسه. اعمل Share لأي فيديو من يوتيوب واختار SleepTube.",
                 modifier = Modifier.align(Alignment.Center).padding(32.dp),
                 color = Color.White, textAlign = TextAlign.Center
             )
-        }
+        } else key(size) {
+            val pager = rememberPagerState(initialPage = loopStart(size, sel)) { loopCount(size) }
+            val scope = rememberCoroutineScope()
+            val cur = real(pager.currentPage, size)
+            LaunchedEffect(pager.settledPage) { onSelect(real(pager.settledPage, size)) }
+            val ch = channels[cur]
+            val heroVideo = remember(ch.key, tick, ch.videos.size) { ch.videos.getOrNull(nextUpIndex(ch.videos)) }
+            HeroBackground(heroVideo)
 
-        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout)) {
-            Row(
-                Modifier.fillMaxWidth().padding(top = 20.dp, end = 20.dp),
-                verticalAlignment = Alignment.Top
+            BoxWithConstraints(
+                Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout)
+                    .padding(top = 72.dp, bottom = 24.dp)
             ) {
-                // Tiles row.
-                LazyRow(
-                    state = listState,
-                    modifier = Modifier.weight(1f).height(150.dp),
-                    contentPadding = PaddingValues(start = 24.dp, end = 24.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    itemsIndexed(channels, key = { _, c -> c.key }) { i, c ->
-                        Tile(c, tick, i == sel, onClick = { if (i == sel) onOpen(c) else onSelect(i) }, onFocus = { onSelect(i) })
-                    }
-                }
-                TvCornerButtons(landscape, onRotate, onSubs, onSettings, Modifier.padding(top = 4.dp))
-            }
-
-            Spacer(Modifier.weight(1f))
-
-            // Info of the selected tile; slides in when the selection changes.
-            if (ch != null) {
-                AnimatedContent(
-                    targetState = sel,
-                    transitionSpec = {
-                        val dir = if (targetState > initialState) 1 else -1
-                        val sign = if (rtl) -dir else dir
-                        (slideInHorizontally(tween(420)) { w -> sign * w / 4 } + fadeIn(tween(420)))
-                            .togetherWith(slideOutHorizontally(tween(260)) { w -> -sign * w / 4 } + fadeOut(tween(260)))
-                    },
-                    label = "info",
-                ) { i ->
-                    val c = channels.getOrNull(i) ?: return@AnimatedContent
-                    val n = remember(c.key, tick, c.videos.size) { nextUpIndex(c.videos) }
-                    val v = c.videos.getOrNull(n)
-                    val frac = remember(v?.key, tick) { v?.let { watchedFractionOf(it.key) } ?: 0f }
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 32.dp)) {
-                        Text(
-                            c.name, color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 40.sp,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            "الحلقة ${n + 1} من ${c.videos.size}" + (v?.let { " • " + it.title } ?: ""),
-                            color = Color(0xCCFFFFFF), fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(Modifier.height(14.dp))
-                        ThickBar(frac, Modifier.widthIn(max = 360.dp))
-                        Spacer(Modifier.height(18.dp))
-                        PlayButton(if (frac > 0f && frac < 1f) "كمّل" else "شغّل") { onOpen(c) }
-                    }
-                }
-            }
-            Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.BottomEnd) {
-                Column(Modifier.widthIn(max = 380.dp), horizontalAlignment = Alignment.End) {
-                    if (timerText != null) {
-                        Text(timerText, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
-                    }
-                    overlay()
+                // Card picture: as large as fits, 16:9, leaving room for name / progress below.
+                val imgH = minOf(maxHeight - 120.dp, maxWidth * 0.72f * 9f / 16f).coerceAtLeast(120.dp)
+                val cardW = imgH * 16f / 9f
+                val side = ((maxWidth - cardW) / 2).coerceAtLeast(0.dp)
+                HorizontalPager(
+                    state = pager,
+                    modifier = Modifier.fillMaxSize(),
+                    pageSize = PageSize.Fixed(cardW),
+                    contentPadding = PaddingValues(horizontal = side),
+                    pageSpacing = 18.dp,
+                    beyondViewportPageCount = 2,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) { page ->
+                    val i = real(page, size)
+                    val c = channels[i]
+                    HomeCard(
+                        c, tick, imgH, isCurrent = page == pager.currentPage,
+                        modifier = Modifier.carouselPage(pager, page, tilt = 8f),
+                        onClick = {
+                            if (page == pager.currentPage) onOpen(c)
+                            else scope.launch { pager.animateScrollToPage(page) }
+                        }
+                    )
                 }
             }
         }
-    }
-}
 
-@Composable
-private fun PlayButton(text: String, onClick: () -> Unit) {
-    val pulse = rememberInfiniteTransition(label = "pulse")
-    val s by pulse.animateFloat(1f, 1.05f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "s")
-    Row(
-        Modifier.graphicsLayer { scaleX = s; scaleY = s }
-            .shadow(12.dp, RoundedCornerShape(50))
-            .clip(RoundedCornerShape(50)).background(Color.White)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 28.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = Color.Black, modifier = Modifier.size(28.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(text, color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 20.sp)
-    }
-}
-
-@Composable
-private fun Tile(c: TvChannel, tick: Int, isSel: Boolean, onClick: () -> Unit, onFocus: () -> Unit) {
-    val size by animateDpAsState(
-        if (isSel) 128.dp else 88.dp,
-        spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow), label = "tile"
-    )
-    val lift by animateDpAsState(if (isSel) 0.dp else 8.dp, spring(dampingRatio = 0.7f), label = "lift")
-    val n = remember(c.key, tick, c.videos.size) { nextUpIndex(c.videos) }
-    val source = remember { MutableInteractionSource() }
-    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.offset(y = lift)) {
-        Box(
-            Modifier.size(size)
-                .shadow(if (isSel) 18.dp else 4.dp, RoundedCornerShape(18.dp))
-                .clip(RoundedCornerShape(18.dp))
-                .border(BorderStroke(if (isSel) 3.dp else 1.dp, if (isSel) Color.White else Color(0x44FFFFFF)), RoundedCornerShape(18.dp))
-                .onFocusChanged { if (it.isFocused) onFocus() }
-                .clickable(interactionSource = source, indication = null, onClick = onClick)
+        TvCornerButtons(
+            landscape, onRotate, onSubs, onSettings,
+            Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.displayCutout)
+                .padding(top = 18.dp, end = 20.dp)
+        )
+        Column(
+            Modifier.align(Alignment.BottomEnd).padding(16.dp).widthIn(max = 380.dp),
+            horizontalAlignment = Alignment.End
         ) {
-            Thumb(c.videos.getOrNull(n), Modifier.fillMaxSize(), big = false)
-            if (c.dir == null) {
-                // المنوعات: a small mark so it reads as the "everything else" tile.
-                Box(
-                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color(0x99000000))
-                        .padding(vertical = 2.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(MISC_NAME, color = Color.White, fontSize = 11.sp, maxLines = 1)
-                }
+            if (timerText != null) {
+                Text(timerText, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
             }
+            overlay()
         }
+    }
+}
+
+/** One channel: picture, name, "الحلقة x من y" and progress, all one swipeable card. */
+@Composable
+private fun HomeCard(
+    c: TvChannel,
+    tick: Int,
+    imgH: Dp,
+    isCurrent: Boolean,
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
+    val n = remember(c.key, tick, c.videos.size) { nextUpIndex(c.videos) }
+    val v = c.videos.getOrNull(n)
+    val frac = remember(v?.key, tick) { v?.let { watchedFractionOf(it.key) } ?: 0f }
+    val border by animateDpAsState(if (isCurrent) 4.dp else 0.dp, tween(250), label = "border")
+    val playAlpha by animateFloatAsState(if (isCurrent) 1f else 0f, tween(300), label = "play")
+    val source = remember { MutableInteractionSource() }
+    Column(
+        modifier.fillMaxWidth().clickable(interactionSource = source, indication = null, onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            Modifier.fillMaxWidth().height(imgH)
+                .shadow(if (isCurrent) 28.dp else 8.dp, RoundedCornerShape(26.dp))
+                .clip(RoundedCornerShape(26.dp))
+                .border(BorderStroke(border, Color.White), RoundedCornerShape(26.dp))
+        ) {
+            Thumb(v, Modifier.fillMaxSize())
+            Box(
+                Modifier.align(Alignment.Center).size(88.dp).graphicsLayer { alpha = playAlpha }
+                    .clip(CircleShape).background(Glass),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Filled.PlayArrow, contentDescription = "شغّل", tint = Color.White, modifier = Modifier.size(64.dp))
+            }
+            Text(
+                "${n + 1} / ${c.videos.size}",
+                modifier = Modifier.align(Alignment.TopStart).padding(12.dp)
+                    .clip(RoundedCornerShape(12.dp)).background(Glass)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                color = Color.White, fontWeight = FontWeight.Bold
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(
+            c.name, color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 26.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "الحلقة ${n + 1} من ${c.videos.size}",
+            color = Color(0xCCFFFFFF), fontSize = 14.sp, maxLines = 1
+        )
+        Spacer(Modifier.height(10.dp))
+        ThickBar(frac, Modifier.fillMaxWidth(0.8f))
     }
 }
 
@@ -437,13 +431,18 @@ fun TvChannelScreen(
         LaunchedEffect(Unit) { onBack() }
         return
     }
-    val pager = rememberPagerState(initialPage = focusIndex.coerceIn(0, ch.videos.size - 1)) { ch.videos.size }
+    val size = ch.videos.size
+    // Looping: past the last video comes the first again, and before the first the last.
+    val pager = key(size) {
+        rememberPagerState(initialPage = loopStart(size, focusIndex.coerceIn(0, size - 1))) { loopCount(size) }
+    }
     val scope = rememberCoroutineScope()
     LaunchedEffect(focusTick) {
-        val target = focusIndex.coerceIn(0, ch.videos.size - 1)
+        val target = nearestPage(pager, size, focusIndex.coerceIn(0, size - 1))
         if (pager.currentPage != target) pager.animateScrollToPage(target)
     }
-    val current = ch.videos.getOrNull(pager.currentPage)
+    val curReal = real(pager.currentPage, size)
+    val current = ch.videos.getOrNull(curReal)
     val frac = remember(current?.key, tick) { current?.let { watchedFractionOf(it.key) } ?: 0f }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { try { focus.requestFocus() } catch (_: Exception) {} }
@@ -462,9 +461,9 @@ fun TvChannelScreen(
                     AndroidKeyEvent.KEYCODE_DPAD_CENTER, AndroidKeyEvent.KEYCODE_ENTER -> 0
                     else -> return@onKeyEvent false
                 }
-                if (step == 0) onPlay(pager.currentPage)
+                if (step == 0) onPlay(real(pager.currentPage, size))
                 else scope.launch {
-                    pager.animateScrollToPage((pager.currentPage + step).coerceIn(0, ch.videos.size - 1))
+                    pager.animateScrollToPage((pager.currentPage + step).coerceIn(0, pager.pageCount - 1))
                 }
                 true
             }
@@ -485,16 +484,16 @@ fun TvChannelScreen(
                     Text(timerText, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
                     Spacer(Modifier.width(8.dp))
                 }
-                Text("${pager.currentPage + 1} / ${ch.videos.size}", color = Color.White, fontWeight = FontWeight.Bold)
+                Text("${curReal + 1} / $size", color = Color.White, fontWeight = FontWeight.Bold)
             }
             HorizontalPager(
                 state = pager,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 56.dp),
                 pageSpacing = 0.dp,
-                key = { ch.videos[it].key },
             ) { page ->
-                val v = ch.videos[page]
+                val idx = real(page, size)
+                val v = ch.videos[idx]
                 Column(
                     Modifier.fillMaxSize().carouselPage(pager, page),
                     verticalArrangement = Arrangement.Center,
@@ -510,7 +509,7 @@ fun TvChannelScreen(
                                 .clip(RoundedCornerShape(28.dp))
                                 .border(2.dp, Color(0x55FFFFFF), RoundedCornerShape(28.dp))
                                 // Tap only (not focusable): the remote is handled by the screen itself.
-                                .pointerInput(page) { detectTapGestures { onPlay(page) } }
+                                .pointerInput(page) { detectTapGestures { onPlay(idx) } }
                         ) {
                             Thumb(v, Modifier.fillMaxSize())
                             Box(
@@ -534,14 +533,14 @@ fun TvChannelScreen(
 }
 
 /** Neighbouring pages shrink, fade and tilt away; the centred one is full size. */
-private fun Modifier.carouselPage(state: PagerState, page: Int): Modifier = graphicsLayer {
+private fun Modifier.carouselPage(state: PagerState, page: Int, tilt: Float = 12f): Modifier = graphicsLayer {
     val offset = ((state.currentPage - page) + state.currentPageOffsetFraction)
     val f = abs(offset).coerceIn(0f, 1f)
     val s = lerp(1f, 0.82f, f)
     scaleX = s
     scaleY = s
     alpha = lerp(1f, 0.45f, f)
-    rotationY = offset.coerceIn(-1f, 1f) * 12f
+    rotationY = offset.coerceIn(-1f, 1f) * tilt
     cameraDistance = 12f * density
 }
 

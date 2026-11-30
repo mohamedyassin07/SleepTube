@@ -64,7 +64,8 @@ object VideoRepo {
     private val BAD_CHARS = Regex("""[\\/:*?"<>|\p{Cntrl}]""")
     private val SPACES = Regex("""\s+""")
 
-    private val memCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+    // A quarter of the heap: full-screen thumbnails are several MB each.
+    private val memCache = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 4).toInt().coerceIn(16 shl 20, 128 shl 20)) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
@@ -299,14 +300,15 @@ object VideoRepo {
 
     private const val BIG = "#big"
     private const val SMALL_W = 320
-    private const val BIG_W = 800
+    /** Full-screen artwork: up to 1080p width-wise (never upscaled past the video itself). */
+    private const val BIG_W = 1920
 
     private fun thumbFile(ctx: Context, item: VideoItem, big: Boolean = false): File {
         val dir = File(ctx.cacheDir, "thumbs")
         // Without the cache dir the thumbnail is still shown, it just isn't cached on disk.
         dir.ensureDir()
         val h = (item.key.hashCode().toLong() and 0xffffffffL).toString(16)
-        return File(dir, if (big) "${h}_${item.size}_big.jpg" else "${h}_${item.size}.jpg")
+        return File(dir, if (big) "${h}_${item.size}_hd.jpg" else "${h}_${item.size}.jpg")
     }
 
     /** Drops both thumbnail sizes (memory and disk) of a deleted file. */
@@ -315,6 +317,8 @@ object VideoRepo {
         memCache.remove(item.key + BIG)
         thumbFile(ctx, item).deleteOrWarn()
         thumbFile(ctx, item, big = true).deleteOrWarn()
+        // Older, lower-resolution big thumbnail from earlier builds.
+        File(thumbFile(ctx, item).path.removeSuffix(".jpg") + "_big.jpg").deleteOrWarn()
     }
 
     /** [big] = the larger version used by the TV / kids screens. */
@@ -346,7 +350,7 @@ object VideoRepo {
             val scaled = Bitmap.createScaledBitmap(frame, w, h, true)
             if (scaled !== frame) frame.recycle()
             try {
-                FileOutputStream(f).use { scaled.compress(Bitmap.CompressFormat.JPEG, if (big) 85 else 80, it) }
+                FileOutputStream(f).use { scaled.compress(Bitmap.CompressFormat.JPEG, if (big) 92 else 80, it) }
             } catch (_: Exception) {}
             memCache.put(memKey, scaled)
             return scaled
