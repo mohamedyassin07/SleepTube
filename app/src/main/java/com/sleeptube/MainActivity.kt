@@ -79,6 +79,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -114,6 +115,8 @@ class MainActivity : ComponentActivity() {
     private val tab = mutableIntStateOf(0) // 0 = التحميلات, 1 = المتابعة
     private val showSettings = mutableStateOf(false)
     private val pendingSubUrl = mutableStateOf<String?>(null)
+    private val uiStyle = mutableIntStateOf(Prefs.UI_CLASSIC)
+    private val resumeTick = mutableIntStateOf(0) // bumps each time the app comes back to the front
 
     // in-app updater state
     private val update = mutableStateOf<Updater.Result.Available?>(null)
@@ -125,6 +128,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         Prefs.init(this)
+        uiStyle.intValue = Prefs.uiStyle
         SleepTimer.ensureStarted()
 
         lifecycleScope.launch { SleepTimer.expired.collect { finishAndRemoveTask() } }
@@ -159,6 +163,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         folderOk.value = VideoRepo.hasFolderAccess(this)
         refreshTick.intValue++
+        resumeTick.intValue++
         if (folderOk.value) {
             consumePendingUrl()
             if (Subs.enqueueDueChecks(this)) DownloadService.start(this)
@@ -392,6 +397,7 @@ class MainActivity : ComponentActivity() {
                     onPrefillConsumed = { pendingSubUrl.value = null },
                 )
             }
+            uiStyle.intValue == Prefs.UI_TV -> TvScreen(onSettings = { showSettings.value = true })
             else -> ListScreen(onSettings = { showSettings.value = true })
         }
     }
@@ -610,6 +616,89 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** TV / kids style home: big channel cards, then one channel's videos as a pager. */
+    @Composable
+    private fun TvScreen(onSettings: () -> Unit) {
+        val ctx = LocalContext.current
+        val tick by refreshTick
+        val rt by resumeTick
+        val remaining by SleepTimer.remaining.collectAsState()
+        val dl by DownloadService.state.collectAsState()
+        val channels = remember { mutableStateListOf<TvChannel>() }
+        var loaded by remember { mutableStateOf(false) }
+        var openKey by rememberSaveable { mutableStateOf<String?>(null) }
+        var focusIndex by remember { mutableIntStateOf(0) }
+        var focusTick by remember { mutableIntStateOf(0) }
+        val timerText = if (remaining >= 0) "هيقفل بعد ${formatTime(remaining)}" else null
+        val waiting = remember(tick, dl) {
+            val n = Prefs.queueSize()
+            val r = Net.blockedReason(ctx)
+            if (n > 0 && r != null) "$r • في الطابور $n" else null
+        }
+
+        LaunchedEffect(tick) {
+            val (folders, root) = withContext(Dispatchers.IO) { VideoRepo.listAll(ctx) }
+            channels.clear(); channels.addAll(tvChannels(folders, root))
+            loaded = true
+        }
+        val open = channels.firstOrNull { it.key == openKey }
+
+        // Coming back (e.g. from the player): show the video that played last, else the next one.
+        LaunchedEffect(rt, loaded) {
+            val ch = channels.firstOrNull { it.key == openKey } ?: return@LaunchedEffect
+            val last = ch.videos.indexOfFirst { it.key == PlaybackService.lastMediaId }
+            focusIndex = if (last >= 0) last else nextUpIndex(ch.videos)
+            focusTick++
+        }
+
+        fun play(ch: TvChannel, index: Int) {
+            // The player resumes the item at its saved position (Prefs.startPosition).
+            PlayerActivity.start(ctx, ch.videos, index)
+        }
+
+        if (open != null) {
+            BackHandler { openKey = null }
+            TvChannelScreen(
+                ch = open, tick = tick, focusIndex = focusIndex, focusTick = focusTick,
+                timerText = timerText,
+                onBack = { openKey = null },
+                onPlay = { play(open, it) },
+            )
+            return
+        }
+        if (loaded && openKey != null) openKey = null // channel gone (deleted / emptied)
+
+        TvHomeScreen(
+            channels = channels,
+            tick = tick,
+            timerText = timerText,
+            header = {
+                Column {
+                    UpdateBanner()
+                    if (dl.active) DownloadCard(dl)
+                    else if (waiting != null) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                        ) {
+                            Text(waiting, modifier = Modifier.padding(12.dp), fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            },
+            bottomBar = { BottomNav() },
+            onSettings = onSettings,
+            onOpen = { ch ->
+                // Straight into the video whose turn it is; the channel's pager waits behind it.
+                val next = nextUpIndex(ch.videos)
+                focusIndex = next
+                focusTick++
+                openKey = ch.key
+                play(ch, next)
+            },
+        )
+    }
+
     @Composable
     private fun DownloadCard(dl: DlState) {
         val ctx = LocalContext.current
@@ -647,13 +736,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun watchedFraction(key: String): Float = when {
-        Prefs.finished(key) -> 1f
-        else -> {
-            val dur = Prefs.duration(key)
-            if (dur > 0) (Prefs.position(key).toFloat() / dur).coerceIn(0f, 1f) else 0f
-        }
-    }
+    private fun watchedFraction(key: String): Float = watchedFractionOf(key)
 
     /** No background of its own; only a subtle highlight while selected. */
     @Composable
@@ -780,6 +863,38 @@ class MainActivity : ComponentActivity() {
                 Text(folderName, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(onClick = onChangeFolder) { Text("غير الفولدر") }
+
+                Spacer(Modifier.height(16.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(16.dp))
+
+                Text("شكل الواجهة", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(4.dp))
+                val style by uiStyle
+                listOf(
+                    Triple(Prefs.UI_CLASSIC, "التقليدي", "القايمة العادية زي ما هي."),
+                    Triple(Prefs.UI_TV, "تليفزيون / أطفال", "كروت كبيرة لكل بلاي ليست والمنوعات، وكل كارت يكمل من الفيديو اللي عليه الدور. جوه القناة صور كبيرة وتقلب يمين وشمال."),
+                ).forEach { (value, title, desc) ->
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .selectable(selected = style == value, role = Role.RadioButton, onClick = {
+                                uiStyle.intValue = value
+                                Prefs.uiStyle = value
+                            })
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(selected = style == value, onClick = null)
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(title)
+                            Text(
+                                desc, style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
 
                 Spacer(Modifier.height(16.dp))
                 HorizontalDivider()

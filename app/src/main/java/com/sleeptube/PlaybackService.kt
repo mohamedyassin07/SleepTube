@@ -112,6 +112,7 @@ class PlaybackService : MediaSessionService() {
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             if (mediaItem == null) return
+            lastMediaId = mediaItem.mediaId
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
                 reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
             ) {
@@ -287,6 +288,8 @@ class PlaybackService : MediaSessionService() {
         /** Folder the current list was opened from (null = chosen folder root). Same process. */
         @Volatile var sourceDir: String? = null
         @Volatile var sourceSet: Boolean = false
+        /** Last item that played (document uri), so the TV screen can show where we stopped. */
+        @Volatile var lastMediaId: String? = null
 
         fun mediaItemOf(key: String, title: String): MediaItem {
             val uri = Uri.parse(key)

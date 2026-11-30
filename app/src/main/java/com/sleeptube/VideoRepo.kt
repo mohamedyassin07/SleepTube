@@ -64,7 +64,7 @@ object VideoRepo {
     private val BAD_CHARS = Regex("""[\\/:*?"<>|\p{Cntrl}]""")
     private val SPACES = Regex("""\s+""")
 
-    private val memCache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
+    private val memCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
@@ -277,8 +277,7 @@ object VideoRepo {
     fun deleteFolder(ctx: Context, folder: FolderItem): Boolean {
         folder.videos.forEach {
             Prefs.forget(it.key)
-            memCache.remove(it.key)
-            thumbFile(ctx, it).deleteOrWarn()
+            forgetThumbs(ctx, it)
         }
         val ok = try {
             DocumentsContract.deleteDocument(ctx.contentResolver, folder.uri)
@@ -293,30 +292,44 @@ object VideoRepo {
         } catch (_: Exception) { false }
         if (ok) {
             Prefs.forget(item.key)
-            memCache.remove(item.key)
-            thumbFile(ctx, item).deleteOrWarn()
+            forgetThumbs(ctx, item)
         }
         return ok
     }
 
-    private fun thumbFile(ctx: Context, item: VideoItem): File {
+    private const val BIG = "#big"
+    private const val SMALL_W = 320
+    private const val BIG_W = 800
+
+    private fun thumbFile(ctx: Context, item: VideoItem, big: Boolean = false): File {
         val dir = File(ctx.cacheDir, "thumbs")
         // Without the cache dir the thumbnail is still shown, it just isn't cached on disk.
         dir.ensureDir()
         val h = (item.key.hashCode().toLong() and 0xffffffffL).toString(16)
-        return File(dir, "${h}_${item.size}.jpg")
+        return File(dir, if (big) "${h}_${item.size}_big.jpg" else "${h}_${item.size}.jpg")
     }
 
-    fun cachedThumb(item: VideoItem): Bitmap? = memCache.get(item.key)
+    /** Drops both thumbnail sizes (memory and disk) of a deleted file. */
+    private fun forgetThumbs(ctx: Context, item: VideoItem) {
+        memCache.remove(item.key)
+        memCache.remove(item.key + BIG)
+        thumbFile(ctx, item).deleteOrWarn()
+        thumbFile(ctx, item, big = true).deleteOrWarn()
+    }
+
+    /** [big] = the larger version used by the TV / kids screens. */
+    fun cachedThumb(item: VideoItem, big: Boolean = false): Bitmap? =
+        memCache.get(if (big) item.key + BIG else item.key)
 
     /** Loads (or generates) a thumbnail. Call on a background thread. Returns null for audio. */
-    fun thumbnail(ctx: Context, item: VideoItem): Bitmap? {
+    fun thumbnail(ctx: Context, item: VideoItem, big: Boolean = false): Bitmap? {
         if (item.isAudio) return null
-        memCache.get(item.key)?.let { return it }
-        val f = thumbFile(ctx, item)
+        val memKey = if (big) item.key + BIG else item.key
+        memCache.get(memKey)?.let { return it }
+        val f = thumbFile(ctx, item, big)
         if (f.exists()) {
             BitmapFactory.decodeFile(f.absolutePath)?.let {
-                memCache.put(item.key, it)
+                memCache.put(memKey, it)
                 return it
             }
         }
@@ -328,14 +341,14 @@ object VideoRepo {
             val frame = r.getFrameAtTime(atUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 ?: r.frameAtTime
                 ?: return null
-            val w = 320
+            val w = (if (big) BIG_W else SMALL_W).coerceAtMost(frame.width.coerceAtLeast(1))
             val h = (frame.height * w / frame.width.coerceAtLeast(1)).coerceAtLeast(1)
             val scaled = Bitmap.createScaledBitmap(frame, w, h, true)
             if (scaled !== frame) frame.recycle()
             try {
-                FileOutputStream(f).use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+                FileOutputStream(f).use { scaled.compress(Bitmap.CompressFormat.JPEG, if (big) 85 else 80, it) }
             } catch (_: Exception) {}
-            memCache.put(item.key, scaled)
+            memCache.put(memKey, scaled)
             return scaled
         } catch (_: Throwable) {
             return null

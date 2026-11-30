@@ -10,6 +10,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -35,6 +38,7 @@ import androidx.media3.session.SessionToken
 import androidx.media3.ui.PlayerView
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 @OptIn(UnstableApi::class)
 class PlayerActivity : ComponentActivity() {
@@ -44,6 +48,66 @@ class PlayerActivity : ComponentActivity() {
     private var controller: MediaController? = null
     private var pendingIntent: Intent? = null
     private var leftPipAt = 0L
+
+    // ---- TV / kids style: swipe left/right between videos, thick progress bar always on top ----
+    private lateinit var tvBar: ThickBarView
+    private var tvMode = false
+    private val barHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val barTick = object : Runnable {
+        override fun run() {
+            val c = controller
+            val dur = c?.duration ?: C.TIME_UNSET
+            tvBar.fraction = if (c != null && dur > 0) c.currentPosition.toFloat() / dur else 0f
+            barHandler.postDelayed(this, 500)
+        }
+    }
+    private var swipeIgnored = false
+    private val swipeDetector by lazy {
+        GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+                if (e1 == null || swipeIgnored) return false
+                val dx = e2.x - e1.x
+                val dy = e2.y - e1.y
+                val minDist = 80 * resources.displayMetrics.density
+                if (abs(dx) < minDist || abs(dx) < 2 * abs(dy) || abs(vx) < 500) return false
+                val c = controller ?: return false
+                // Right-to-left app: the next video comes from the left, like turning a page.
+                if (dx > 0) {
+                    if (c.hasNextMediaItem()) c.seekToNextMediaItem()
+                } else {
+                    if (c.hasPreviousMediaItem()) c.seekToPreviousMediaItem()
+                }
+                c.play()
+                return true
+            }
+        })
+    }
+
+    /** Returns true when this event finished a swipe to another video. */
+    private fun onTvTouch(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            // Dragging the seek bar must not count as a swipe to another video.
+            val bar = playerView.findViewById<View>(androidx.media3.ui.R.id.exo_progress)
+            swipeIgnored = false
+            if (playerView.isControllerFullyVisible && bar != null && bar.isShown) {
+                val r = android.graphics.Rect()
+                bar.getGlobalVisibleRect(r)
+                val pad = (32 * resources.displayMetrics.density).toInt()
+                r.inset(0, -pad)
+                swipeIgnored = r.contains(ev.rawX.toInt(), ev.rawY.toInt())
+            }
+        }
+        return swipeDetector.onTouchEvent(ev)
+    }
+
+    /** Reads the UI style; shows / hides the thick bar. */
+    private fun applyTvMode() {
+        tvMode = Prefs.tvMode
+        val show = tvMode && !isInPictureInPictureMode
+        tvBar.visibility = if (show) View.VISIBLE else View.GONE
+        barHandler.removeCallbacks(barTick)
+        if (show) barHandler.post(barTick)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,7 +127,25 @@ class PlayerActivity : ComponentActivity() {
             setShowShuffleButton(false)
             controllerAutoShow = true
         }
-        setContentView(playerView)
+        tvBar = ThickBarView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, (10 * resources.displayMetrics.density).toInt(), Gravity.TOP
+            )
+        }
+        val root = object : FrameLayout(this) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (tvMode && !isInPictureInPictureMode && onTvTouch(ev) &&
+                    ev.actionMasked == MotionEvent.ACTION_UP
+                ) {
+                    // A swipe to another video: don't let the lifted finger also toggle the controls.
+                    ev.action = MotionEvent.ACTION_CANCEL
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }
+        root.addView(playerView)
+        root.addView(tvBar)
+        setContentView(root)
         // Keep the controller (seek bar + buttons) inside the safe area: it must never sit under
         // the navigation bar / cutout, whether the bars are currently hidden or shown on swipe.
         // The video itself stays edge to edge.
@@ -207,6 +289,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         playerView.useController = !isInPictureInPictureMode
+        applyTvMode()
         ViewCompat.getRootWindowInsets(playerView)?.let { applyControllerInsets(it) }
         ViewCompat.requestApplyInsets(playerView)
         SleepTimer.playerInPip = isInPictureInPictureMode
@@ -225,6 +308,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         setVideoEnabled(true)
+        applyTvMode()
     }
 
     /**
@@ -247,6 +331,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         if (!isChangingConfigurations && !isInPictureInPictureMode) setVideoEnabled(false)
+        barHandler.removeCallbacks(barTick)
         // Fallback for devices that report the PiP mode change before onStop on dismissal.
         if (!isInPictureInPictureMode && leftPipAt != 0L &&
             android.os.SystemClock.elapsedRealtime() - leftPipAt < 1500
@@ -272,6 +357,12 @@ class PlayerActivity : ComponentActivity() {
         }
         val bars = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars())
         val cut = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+        (tvBar.layoutParams as? FrameLayout.LayoutParams)?.let {
+            if (it.topMargin != cut.top || it.leftMargin != cut.left || it.rightMargin != cut.right) {
+                it.setMargins(cut.left, cut.top, cut.right, 0)
+                tvBar.layoutParams = it
+            }
+        }
         ctrl.setPadding(
             maxOf(bars.left, cut.left), maxOf(bars.top, cut.top),
             maxOf(bars.right, cut.right), maxOf(bars.bottom, cut.bottom)
@@ -304,6 +395,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onDestroy() {
         SleepTimer.playerInPip = false
         if (!isChangingConfigurations) setVideoEnabled(false)
+        barHandler.removeCallbacks(barTick)
         controller?.removeListener(playerListener)
         playerView.player = null
         controllerFuture?.let { MediaController.releaseFuture(it) }
@@ -325,5 +417,26 @@ class PlayerActivity : ComponentActivity() {
                 .putExtra(EXTRA_DIR, items.getOrNull(index)?.dir ?: "")
             ctx.startActivity(i)
         }
+    }
+}
+
+/** Thick progress bar for the TV / kids style (filled part in amber; follows RTL). */
+class ThickBarView(ctx: Context) : View(ctx) {
+    private val track = android.graphics.Paint().apply { color = 0x55FFFFFF }
+    private val fill = android.graphics.Paint().apply { color = 0xFFFFC107.toInt() }
+
+    var fraction: Float = 0f
+        set(v) {
+            val n = v.coerceIn(0f, 1f)
+            if (n != field) { field = n; invalidate() }
+        }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        canvas.drawRect(0f, 0f, w, h, track)
+        val f = w * fraction
+        if (layoutDirection == View.LAYOUT_DIRECTION_RTL) canvas.drawRect(w - f, 0f, w, h, fill)
+        else canvas.drawRect(0f, 0f, f, h, fill)
     }
 }

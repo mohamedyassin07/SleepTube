@@ -192,6 +192,17 @@ object Prefs {
         get() = sp.getBoolean("subs_wifi_only", true)
         set(v) { sp.edit().putBoolean("subs_wifi_only", v).apply() }
 
+    // ---- UI style ----
+    const val UI_CLASSIC = 0
+    const val UI_TV = 1
+
+    /** [UI_CLASSIC] = the list (default), [UI_TV] = big cards / kids style. */
+    var uiStyle: Int
+        get() = sp.getInt("ui_style", UI_CLASSIC)
+        set(v) { sp.edit().putInt("ui_style", v).apply() }
+
+    val tvMode: Boolean get() = uiStyle == UI_TV
+
     // ---- in-app updater ----
     var lastAppUpdateCheck: Long
         get() = sp.getLong("last_app_update_check", 0L)
