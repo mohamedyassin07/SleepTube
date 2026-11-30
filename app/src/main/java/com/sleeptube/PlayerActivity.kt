@@ -10,10 +10,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
-import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -61,43 +64,129 @@ class PlayerActivity : ComponentActivity() {
             barHandler.postDelayed(this, 500)
         }
     }
+    // Swipe state: the video follows the finger, then slides out and the next one slides in.
+    private lateinit var dimView: View
+    private lateinit var chip: android.widget.TextView
     private var swipeIgnored = false
-    private val swipeDetector by lazy {
-        GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
-                if (e1 == null || swipeIgnored) return false
-                val dx = e2.x - e1.x
-                val dy = e2.y - e1.y
-                val minDist = 80 * resources.displayMetrics.density
-                if (abs(dx) < minDist || abs(dx) < 2 * abs(dy) || abs(vx) < 500) return false
-                val c = controller ?: return false
-                // Right-to-left app: the next video comes from the left, like turning a page.
-                if (dx > 0) {
-                    if (c.hasNextMediaItem()) c.seekToNextMediaItem()
-                } else {
-                    if (c.hasPreviousMediaItem()) c.seekToPreviousMediaItem()
-                }
-                c.play()
-                return true
-            }
-        })
+    private var dragging = false
+    private var animating = false
+    private var downX = 0f
+    private var downY = 0f
+    private var velocity: VelocityTracker? = null
+    private val dp get() = resources.displayMetrics.density
+
+    /** RTL app: dragging right brings the next video (it comes in from the left, like a page). */
+    private fun canGo(dx: Float): Boolean {
+        val c = controller ?: return false
+        return if (dx > 0) c.hasNextMediaItem() else c.hasPreviousMediaItem()
     }
 
-    /** Returns true when this event finished a swipe to another video. */
+    /** Returns true when the event belongs to a swipe (the player must not also handle it). */
     private fun onTvTouch(ev: MotionEvent): Boolean {
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-            // Dragging the seek bar must not count as a swipe to another video.
-            val bar = playerView.findViewById<View>(androidx.media3.ui.R.id.exo_progress)
-            swipeIgnored = false
-            if (playerView.isControllerFullyVisible && bar != null && bar.isShown) {
-                val r = android.graphics.Rect()
-                bar.getGlobalVisibleRect(r)
-                val pad = (32 * resources.displayMetrics.density).toInt()
-                r.inset(0, -pad)
-                swipeIgnored = r.contains(ev.rawX.toInt(), ev.rawY.toInt())
+        if (animating) return true
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.rawX
+                downY = ev.rawY
+                dragging = false
+                velocity?.recycle()
+                velocity = VelocityTracker.obtain().also { it.addMovement(ev) }
+                // Dragging the seek bar must not count as a swipe to another video.
+                val bar = playerView.findViewById<View>(androidx.media3.ui.R.id.exo_progress)
+                swipeIgnored = false
+                if (playerView.isControllerFullyVisible && bar != null && bar.isShown) {
+                    val r = android.graphics.Rect()
+                    bar.getGlobalVisibleRect(r)
+                    r.inset(0, -(32 * dp).toInt())
+                    swipeIgnored = r.contains(ev.rawX.toInt(), ev.rawY.toInt())
+                }
+                return false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                velocity?.addMovement(ev)
+                if (swipeIgnored) return false
+                val dx = ev.rawX - downX
+                val dy = ev.rawY - downY
+                if (!dragging) {
+                    if (abs(dx) > 24 * dp && abs(dx) > 1.5f * abs(dy)) dragging = true else return false
+                }
+                followFinger(dx)
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (!dragging) return false
+                dragging = false
+                val dx = ev.rawX - downX
+                val vt = velocity
+                vt?.addMovement(ev)
+                vt?.computeCurrentVelocity(1000)
+                val vx = vt?.xVelocity ?: 0f
+                val w = playerView.width.coerceAtLeast(1)
+                val far = abs(dx) > w * 0.25f || (abs(vx) > 900 * dp / 2.5f && vx * dx > 0)
+                if (ev.actionMasked == MotionEvent.ACTION_UP && far && canGo(dx)) switchVideo(dx > 0)
+                else settleBack()
+                return true
             }
         }
-        return swipeDetector.onTouchEvent(ev)
+        return false
+    }
+
+    private fun followFinger(dx: Float) {
+        val w = playerView.width.coerceAtLeast(1).toFloat()
+        // Rubber band when there is nothing on that side.
+        val t = if (canGo(dx)) dx * 0.85f else dx * 0.2f
+        val f = (abs(t) / w).coerceIn(0f, 1f)
+        playerView.translationX = t
+        playerView.scaleX = 1f - 0.12f * f
+        playerView.scaleY = 1f - 0.12f * f
+        dimView.alpha = 0.7f * f
+    }
+
+    private fun settleBack() {
+        playerView.animate().translationX(0f).scaleX(1f).scaleY(1f)
+            .setDuration(260).setInterpolator(OvershootInterpolator(1.2f)).start()
+        dimView.animate().alpha(0f).setDuration(260).start()
+    }
+
+    /** Slide the current video out in the finger's direction, switch, slide the new one in. */
+    private fun switchVideo(next: Boolean) {
+        val c = controller ?: return settleBack()
+        val w = playerView.width.toFloat()
+        val out = if (next) w else -w
+        animating = true
+        playerView.animate().translationX(out).scaleX(0.8f).scaleY(0.8f)
+            .setDuration(200).setInterpolator(AccelerateInterpolator())
+            .withEndAction {
+                if (next) c.seekToNextMediaItem() else c.seekToPreviousMediaItem()
+                c.play()
+                playerView.translationX = -out * 0.6f
+                playerView.scaleX = 0.85f
+                playerView.scaleY = 0.85f
+                playerView.animate().translationX(0f).scaleX(1f).scaleY(1f)
+                    .setDuration(380).setInterpolator(DecelerateInterpolator(2f))
+                    .withEndAction { animating = false }
+                    .start()
+                dimView.animate().alpha(0f).setDuration(380).start()
+                showChip()
+            }
+            .start()
+        dimView.animate().alpha(0.5f).setDuration(200).start()
+    }
+
+    /** "3 / 10" and the title for a moment after switching. */
+    private fun showChip() {
+        val c = controller ?: return
+        val title = c.currentMediaItem?.mediaMetadata?.title?.toString().orEmpty()
+        chip.text = "${c.currentMediaItemIndex + 1} / ${c.mediaItemCount}" + if (title.isNotEmpty()) "   $title" else ""
+        chip.animate().cancel()
+        chip.alpha = 0f
+        chip.translationY = -12 * dp
+        chip.visibility = View.VISIBLE
+        chip.animate().alpha(1f).translationY(0f).setStartDelay(0).setDuration(250).withEndAction {
+            chip.animate().alpha(0f).setStartDelay(1600).setDuration(400)
+                .withEndAction { chip.visibility = View.GONE; chip.animate().setStartDelay(0) }
+                .start()
+        }.start()
     }
 
     /** Reads the UI style; shows / hides the thick bar. */
@@ -105,6 +194,13 @@ class PlayerActivity : ComponentActivity() {
         tvMode = Prefs.tvMode
         val show = tvMode && !isInPictureInPictureMode
         tvBar.visibility = if (show) View.VISIBLE else View.GONE
+        if (!isInPictureInPictureMode) {
+            requestedOrientation = if (tvMode && Prefs.tvLandscape) {
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
         barHandler.removeCallbacks(barTick)
         if (show) barHandler.post(barTick)
     }
@@ -132,19 +228,43 @@ class PlayerActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, (10 * resources.displayMetrics.density).toInt(), Gravity.TOP
             )
         }
+        dimView = View(this).apply {
+            setBackgroundColor(Color.BLACK)
+            alpha = 0f
+            isClickable = false
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        chip = android.widget.TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            val pad = (14 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, pad / 2)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 40 * resources.displayMetrics.density
+                setColor(0xAA000000.toInt())
+            }
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply { topMargin = (28 * resources.displayMetrics.density).toInt() }
+        }
         val root = object : FrameLayout(this) {
             override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-                if (tvMode && !isInPictureInPictureMode && onTvTouch(ev) &&
-                    ev.actionMasked == MotionEvent.ACTION_UP
-                ) {
-                    // A swipe to another video: don't let the lifted finger also toggle the controls.
+                if (tvMode && !isInPictureInPictureMode && onTvTouch(ev)) {
+                    // A swipe: the player must not also toggle its controls / react to the drag.
                     ev.action = MotionEvent.ACTION_CANCEL
                 }
                 return super.dispatchTouchEvent(ev)
             }
         }
+        root.setBackgroundColor(Color.BLACK)
         root.addView(playerView)
+        root.addView(dimView)
         root.addView(tvBar)
+        root.addView(chip)
         setContentView(root)
         // Keep the controller (seek bar + buttons) inside the safe area: it must never sit under
         // the navigation bar / cutout, whether the bars are currently hidden or shown on swipe.

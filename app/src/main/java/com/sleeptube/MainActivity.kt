@@ -117,6 +117,7 @@ class MainActivity : ComponentActivity() {
     private val pendingSubUrl = mutableStateOf<String?>(null)
     private val uiStyle = mutableIntStateOf(Prefs.UI_CLASSIC)
     private val resumeTick = mutableIntStateOf(0) // bumps each time the app comes back to the front
+    private val tvLandscape = mutableStateOf(false)
 
     // in-app updater state
     private val update = mutableStateOf<Updater.Result.Available?>(null)
@@ -129,6 +130,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         Prefs.init(this)
         uiStyle.intValue = Prefs.uiStyle
+        tvLandscape.value = Prefs.tvLandscape
+        applyWindowMode()
         SleepTimer.ensureStarted()
 
         lifecycleScope.launch { SleepTimer.expired.collect { finishAndRemoveTask() } }
@@ -143,6 +146,37 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * TV style: full screen (system bars hidden, swipe to peek) and, if chosen, locked to
+     * landscape. Classic style: normal bars, free rotation.
+     */
+    private fun applyWindowMode() {
+        val tv = uiStyle.intValue == Prefs.UI_TV
+        requestedOrientation = if (tv && tvLandscape.value) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        val c = androidx.core.view.WindowInsetsControllerCompat(window, window.decorView)
+        if (tv) {
+            c.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            c.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        } else {
+            c.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    private fun toggleTvLandscape() {
+        tvLandscape.value = !tvLandscape.value
+        Prefs.tvLandscape = tvLandscape.value
+        applyWindowMode()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && uiStyle.intValue == Prefs.UI_TV) applyWindowMode()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -629,6 +663,8 @@ class MainActivity : ComponentActivity() {
         var openKey by rememberSaveable { mutableStateOf<String?>(null) }
         var focusIndex by remember { mutableIntStateOf(0) }
         var focusTick by remember { mutableIntStateOf(0) }
+        var selected by rememberSaveable { mutableIntStateOf(0) } // highlighted home tile
+        val landscape by tvLandscape
         val timerText = if (remaining >= 0) "هيقفل بعد ${formatTime(remaining)}" else null
         val waiting = remember(tick, dl) {
             val n = Prefs.queueSize()
@@ -671,8 +707,11 @@ class MainActivity : ComponentActivity() {
         TvHomeScreen(
             channels = channels,
             tick = tick,
+            selected = selected,
+            onSelect = { selected = it },
             timerText = timerText,
-            header = {
+            landscape = landscape,
+            overlay = {
                 Column {
                     UpdateBanner()
                     if (dl.active) DownloadCard(dl)
@@ -686,7 +725,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             },
-            bottomBar = { BottomNav() },
+            onRotate = { toggleTvLandscape() },
+            onSubs = { tab.intValue = 1 },
             onSettings = onSettings,
             onOpen = { ch ->
                 // Straight into the video whose turn it is; the channel's pager waits behind it.
@@ -880,6 +920,7 @@ class MainActivity : ComponentActivity() {
                             .selectable(selected = style == value, role = Role.RadioButton, onClick = {
                                 uiStyle.intValue = value
                                 Prefs.uiStyle = value
+                                applyWindowMode()
                             })
                             .padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically

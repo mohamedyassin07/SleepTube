@@ -203,6 +203,11 @@ object Prefs {
 
     val tvMode: Boolean get() = uiStyle == UI_TV
 
+    /** TV style only: keep the app in landscape (the rotate button in the corner). */
+    var tvLandscape: Boolean
+        get() = sp.getBoolean("tv_landscape", false)
+        set(v) { sp.edit().putBoolean("tv_landscape", v).apply() }
+
     // ---- in-app updater ----
     var lastAppUpdateCheck: Long
         get() = sp.getLong("last_app_update_check", 0L)
